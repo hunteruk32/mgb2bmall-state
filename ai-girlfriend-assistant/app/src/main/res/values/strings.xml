@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">하루</string>
+    <string name="accessibility_desc">비서 \'하루\'가 화면을 읽고 대신 눌러주거나 스크롤할 수 있게 해요. 내가 말로 시킨 동작만 수행해요.</string>
+</resources>
