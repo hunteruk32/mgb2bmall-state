@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>24시간 채널 플레이어</title>
+<style>
+  :root { --bg:#0e0e10; --panel:#1a1a1f; --text:#eee; --muted:#999; --accent:#ff3b3b; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+    font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
+  #setup { max-width:560px; margin:8vh auto; padding:24px; background:var(--panel); border-radius:12px; }
+  h1 { margin:0 0 4px; font-size:22px; }
+  p.sub { margin:0 0 20px; color:var(--muted); font-size:14px; }
+  label { display:block; margin:14px 0 6px; font-size:14px; }
+  input[type=text] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid #333;
+    background:#111; color:var(--text); font-size:15px; }
+  .row { display:flex; gap:16px; margin-top:14px; font-size:14px; }
+  .row label { margin:0; display:flex; align-items:center; gap:6px; }
+  button { margin-top:20px; width:100%; padding:12px; border:0; border-radius:8px;
+    background:var(--accent); color:#fff; font-size:16px; font-weight:600; cursor:pointer; }
+  .hint { color:var(--muted); font-size:12px; margin-top:6px; line-height:1.5; }
+  #err { color:#ff7b7b; font-size:14px; margin-top:12px; min-height:1em; }
+  #stage { display:none; position:fixed; inset:0; background:#000; }
+  #player { width:100%; height:100%; }
+  #bar { position:fixed; left:0; right:0; bottom:0; padding:10px 16px; display:flex; gap:10px;
+    align-items:center; background:linear-gradient(transparent, rgba(0,0,0,.85));
+    opacity:0; transition:opacity .3s; font-size:14px; }
+  #stage:hover #bar, #bar.show { opacity:1; }
+  #bar button { margin:0; width:auto; padding:6px 12px; font-size:13px; background:#333; }
+  #now { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+</style>
+</head>
+<body>
+
+<div id="setup">
+  <h1>📺 24시간 채널 플레이어</h1>
+  <p class="sub">유튜브 채널 하나의 업로드 영상을 끝없이 반복 재생합니다.</p>
+
+  <label for="channel">채널 ID 또는 채널 URL</label>
+  <input id="channel" type="text" placeholder="UCxxxxxxxxxxxxxxxxxxxxxx 또는 https://www.youtube.com/channel/UC...">
+  <div class="hint">
+    @핸들(예: @채널이름)을 쓰려면 아래에 YouTube Data API 키가 필요합니다.<br>
+    키 없이 쓰려면 채널 ID(UC로 시작)를 넣으세요 — 채널 페이지 → 정보 → 채널 공유 → "채널 ID 복사".
+  </div>
+
+  <label for="apikey">YouTube Data API 키 (선택, @핸들 사용 시)</label>
+  <input id="apikey" type="text" placeholder="AIza...">
+
+  <div class="row">
+    <label><input id="shuffle" type="checkbox" checked> 무작위 재생</label>
+    <label><input id="muted" type="checkbox"> 음소거로 시작</label>
+  </div>
+
+  <button id="start">재생 시작</button>
+  <div id="err"></div>
+</div>
+
+<div id="stage">
+  <div id="player"></div>
+  <div id="bar">
+    <span id="now">로딩 중…</span>
+    <button id="prevBtn">⏮ 이전</button>
+    <button id="nextBtn">다음 ⏭</button>
+    <button id="fsBtn">전체화면</button>
+    <button id="backBtn">채널 변경</button>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){ try { return localStorage.getItem(k); } catch { return null; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch {} }
+};
+
+// 이전 설정 / URL 파라미터 불러오기 (?channel=UC...&shuffle=1)
+const params = new URLSearchParams(location.search);
+$('channel').value = params.get('channel') || store.get('ch') || '';
+$('apikey').value  = store.get('key') || '';
+if (params.has('shuffle')) $('shuffle').checked = params.get('shuffle') !== '0';
+
+let player, opts, lastProgress = Date.now(), lastTime = -1;
+
+async function resolveChannelId(input, key) {
+  input = input.trim();
+  let m = input.match(/(UC[\w-]{22})/);
+  if (m) return m[1];
+  m = input.match(/@([\w.\-가-힣]+)/) || (!input.includes('/') && input.match(/^([\w.\-가-힣]+)$/));
+  if (!m) throw new Error('채널 ID나 @핸들을 인식하지 못했습니다.');
+  if (!key) throw new Error('@핸들은 API 키가 필요합니다. 채널 ID(UC…)를 입력하거나 API 키를 넣어주세요.');
+  const r = await fetch(`https://www.googleapis.com/youtube/v3/channels?part=id&forHandle=@${encodeURIComponent(m[1])}&key=${encodeURIComponent(key)}`);
+  const j = await r.json();
+  if (j.error) throw new Error('API 오류: ' + j.error.message);
+  if (!j.items || !j.items.length) throw new Error('해당 핸들의 채널을 찾지 못했습니다.');
+  return j.items[0].id;
+}
+
+$('start').onclick = async () => {
+  $('err').textContent = '';
+  try {
+    const id = await resolveChannelId($('channel').value, $('apikey').value.trim());
+    store.set('ch', id); store.set('key', $('apikey').value.trim());
+    opts = { uploads: 'UU' + id.slice(2), shuffle: $('shuffle').checked, muted: $('muted').checked };
+    history.replaceState(null, '', `?channel=${id}&shuffle=${opts.shuffle?1:0}`);
+    $('setup').style.display = 'none';
+    $('stage').style.display = 'block';
+    loadApi();
+  } catch (e) { $('err').textContent = e.message; }
+};
+
+function loadApi() {
+  if (window.YT && YT.Player) return createPlayer();
+  const s = document.createElement('script');
+  s.src = 'https://www.youtube.com/iframe_api';
+  document.head.appendChild(s);
+}
+window.onYouTubeIframeAPIReady = createPlayer;
+
+function createPlayer() {
+  if (player) { player.destroy(); player = null; }
+  player = new YT.Player('player', {
+    width: '100%', height: '100%',
+    playerVars: { listType: 'playlist', list: opts.uploads, autoplay: 1, rel: 0, playsinline: 1 },
+    events: {
+      onReady: e => {
+        if (opts.muted) e.target.mute();
+        e.target.setLoop(true);                 // 끝나면 처음부터 다시
+        if (opts.shuffle) {
+          e.target.setShuffle(true);
+          // 셔플 후 랜덤 위치에서 시작
+          setTimeout(() => {
+            const list = e.target.getPlaylist() || [];
+            if (list.length) e.target.playVideoAt(Math.floor(Math.random() * list.length));
+          }, 800);
+        } else {
+          e.target.playVideo();
+        }
+      },
+      onStateChange: e => {
+        if (e.data === YT.PlayerState.PLAYING) updateTitle();
+        // 플레이리스트 끝 → loop가 안 먹는 경우 대비
+        if (e.data === YT.PlayerState.ENDED) {
+          const list = player.getPlaylist() || [];
+          if (player.getPlaylistIndex() >= list.length - 1) player.playVideoAt(0);
+        }
+      },
+      onError: () => setTimeout(() => player.nextVideo(), 1000)  // 삽입 금지/삭제 영상은 건너뛰기
+    }
+  });
+}
+
+function updateTitle() {
+  const d = player.getVideoData ? player.getVideoData() : null;
+  const list = player.getPlaylist() || [];
+  $('now').textContent = d && d.title
+    ? `▶ ${d.title}  (${player.getPlaylistIndex() + 1}/${list.length})` : '재생 중';
+}
+
+// 워치독: 1분 이상 재생이 멈춰 있으면 자동 복구 (24시간 무인 재생용)
+setInterval(() => {
+  if (!player || !player.getCurrentTime) return;
+  const t = player.getCurrentTime();
+  const st = player.getPlayerState();
+  if (t !== lastTime || st === YT.PlayerState.PAUSED) { lastTime = t; lastProgress = Date.now(); return; }
+  if (Date.now() - lastProgress > 60000) {
+    lastProgress = Date.now();
+    if (st === YT.PlayerState.BUFFERING || st === -1) createPlayer();  // 완전히 멈춤 → 플레이어 재생성
+    else player.nextVideo();
+  }
+}, 10000);
+
+$('nextBtn').onclick = () => player && player.nextVideo();
+$('prevBtn').onclick = () => player && player.previousVideo();
+$('fsBtn').onclick = () => document.fullscreenElement ? document.exitFullscreen() : $('stage').requestFullscreen();
+$('backBtn').onclick = () => {
+  location.href = location.pathname;   // 설정 화면으로 돌아가기
+};
+
+// 마우스 움직이면 하단 바 잠깐 표시
+let hideT;
+document.addEventListener('mousemove', () => {
+  const b = $('bar'); if (!b) return;
+  b.classList.add('show'); clearTimeout(hideT); hideT = setTimeout(() => b.classList.remove('show'), 2500);
+});
+</script>
+</body>
+</html>
