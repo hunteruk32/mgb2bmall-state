@@ -13,12 +13,13 @@
   h1 { margin:0 0 4px; font-size:22px; }
   p.sub { margin:0 0 20px; color:var(--muted); font-size:14px; }
   label { display:block; margin:14px 0 6px; font-size:14px; }
-  input[type=text] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid #333;
+  input[type=text], select { width:100%; padding:10px 12px; border-radius:8px; border:1px solid #333;
     background:#111; color:var(--text); font-size:15px; }
   .row { display:flex; gap:16px; margin-top:14px; font-size:14px; }
   .row label { margin:0; display:flex; align-items:center; gap:6px; }
   button { margin-top:20px; width:100%; padding:12px; border:0; border-radius:8px;
     background:var(--accent); color:#fff; font-size:16px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:wait; }
   .hint { color:var(--muted); font-size:12px; margin-top:6px; line-height:1.5; }
   #err { color:#ff7b7b; font-size:14px; margin-top:12px; min-height:1em; }
   #stage { display:none; position:fixed; inset:0; background:#000; }
@@ -35,17 +36,27 @@
 
 <div id="setup">
   <h1>📺 24시간 채널 플레이어</h1>
-  <p class="sub">유튜브 채널 하나의 업로드 영상을 끝없이 반복 재생합니다.</p>
+  <p class="sub">유튜브 채널 하나의 영상을 끝없이 반복 재생합니다.</p>
 
   <label for="channel">채널 ID 또는 채널 URL</label>
-  <input id="channel" type="text" placeholder="UCxxxxxxxxxxxxxxxxxxxxxx 또는 https://www.youtube.com/channel/UC...">
+  <input id="channel" type="text" placeholder="@채널이름, 채널 주소, 또는 UCxxxxxxxxxxxxxxxxxxxxxx">
   <div class="hint">
     @핸들(예: @채널이름)을 쓰려면 아래에 YouTube Data API 키가 필요합니다.<br>
     키 없이 쓰려면 채널 ID(UC로 시작)를 넣으세요 — 채널 페이지 → 정보 → 채널 공유 → "채널 ID 복사".
   </div>
 
-  <label for="apikey">YouTube Data API 키 (선택, @핸들 사용 시)</label>
+  <label for="apikey">YouTube Data API 키</label>
   <input id="apikey" type="text" placeholder="AIza...">
+
+  <label for="content">재생할 영상</label>
+  <select id="content">
+    <option value="nolive">라이브 빼고 (일반 영상 + 쇼츠)</option>
+    <option value="all">전체 (라이브 다시보기 포함)</option>
+    <option value="videos">일반 영상만</option>
+    <option value="shorts">쇼츠만</option>
+    <option value="live">라이브 다시보기만</option>
+  </select>
+  <div class="hint">"라이브 빼고"는 API 키가 필요합니다. (영상 수가 많으면 시작까지 몇 초 걸려요)</div>
 
   <div class="row">
     <label><input id="shuffle" type="checkbox" checked> 무작위 재생</label>
@@ -74,13 +85,25 @@ const store = {
   set(k,v){ try { localStorage.setItem(k,v); } catch {} }
 };
 
-// 이전 설정 / URL 파라미터 불러오기 (?channel=UC...&shuffle=1)
+// 유튜브 채널별 숨은 재생목록 접두어 (UC 대신)
+const PREFIX = { all:'UU', videos:'UULF', shorts:'UUSH', live:'UULV' };
+
+// 이전 설정 / URL 파라미터 불러오기 (?channel=UC...&shuffle=1&content=nolive)
 const params = new URLSearchParams(location.search);
 $('channel').value = params.get('channel') || store.get('ch') || '';
 $('apikey').value  = store.get('key') || '';
+$('content').value = params.get('content') || store.get('content') || 'nolive';
 if (params.has('shuffle')) $('shuffle').checked = params.get('shuffle') !== '0';
 
 let player, opts, lastProgress = Date.now(), lastTime = -1;
+// 직접 관리하는 재생 순서 (라이브 빼고 모드)
+let queue = [], qi = 0;
+
+async function api(path, key) {
+  const r = await fetch(`https://www.googleapis.com/youtube/v3/${path}&key=${encodeURIComponent(key)}`);
+  const j = await r.json();
+  return j;
+}
 
 async function resolveChannelId(input, key) {
   input = input.trim();
@@ -90,24 +113,69 @@ async function resolveChannelId(input, key) {
   m = input.match(/@([\w.\-가-힣]+)/) || (!input.includes('/') && input.match(/^([\w.\-가-힣]+)$/));
   if (!m) throw new Error('채널 ID나 @핸들을 인식하지 못했습니다.');
   if (!key) throw new Error('@핸들은 API 키가 필요합니다. 채널 ID(UC…)를 입력하거나 API 키를 넣어주세요.');
-  const r = await fetch(`https://www.googleapis.com/youtube/v3/channels?part=id&forHandle=@${encodeURIComponent(m[1])}&key=${encodeURIComponent(key)}`);
-  const j = await r.json();
+  const j = await api(`channels?part=id&forHandle=@${encodeURIComponent(m[1])}`, key);
   if (j.error) throw new Error('API 오류: ' + j.error.message);
   if (!j.items || !j.items.length) throw new Error('해당 핸들의 채널을 찾지 못했습니다.');
   return j.items[0].id;
 }
 
+// 재생목록의 모든 영상 가져오기 (없는 목록이면 빈 배열)
+async function fetchAll(playlistId, key) {
+  const out = [];
+  let token = '';
+  do {
+    const j = await api(`playlistItems?part=contentDetails&maxResults=50&playlistId=${playlistId}${token ? '&pageToken=' + token : ''}`, key);
+    if (j.error) {
+      if (j.error.code === 404) return out;          // 예: 쇼츠가 없는 채널
+      throw new Error('API 오류: ' + j.error.message);
+    }
+    for (const it of j.items || []) out.push({ id: it.contentDetails.videoId, at: it.contentDetails.videoPublishedAt || '' });
+    token = j.nextPageToken || '';
+  } while (token);
+  return out;
+}
+
+function shuffleArr(a) {
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+
+async function buildQueue() {
+  const id = opts.channelId, key = opts.key;
+  // 전체 업로드를 가져온 뒤, 라이브(다시보기 포함) 영상만 걸러냄
+  const all = await fetchAll('UU' + id.slice(2), key);
+  const live = new Set();
+  for (let i = 0; i < all.length; i += 50) {
+    const ids = all.slice(i, i + 50).map(x => x.id).join(',');
+    const j = await api(`videos?part=liveStreamingDetails&id=${ids}`, key);
+    if (j.error) throw new Error('API 오류: ' + j.error.message);
+    for (const it of j.items || []) if (it.liveStreamingDetails) live.add(it.id);
+  }
+  const list = all.filter(x => !live.has(x.id));
+  if (!list.length) throw new Error('재생할 영상을 찾지 못했습니다.');
+  if (opts.shuffle) shuffleArr(list);
+  else list.sort((a, b) => b.at.localeCompare(a.at));   // 최신순
+  queue = list.map(x => x.id);
+  qi = 0;
+}
+
 $('start').onclick = async () => {
   $('err').textContent = '';
+  $('start').disabled = true;
   try {
-    const id = await resolveChannelId($('channel').value, $('apikey').value.trim());
-    store.set('ch', id); store.set('key', $('apikey').value.trim());
-    opts = { uploads: 'UU' + id.slice(2), shuffle: $('shuffle').checked, muted: $('muted').checked };
-    history.replaceState(null, '', `?channel=${id}&shuffle=${opts.shuffle?1:0}`);
+    const key = $('apikey').value.trim();
+    const id = await resolveChannelId($('channel').value, key);
+    const content = $('content').value;
+    if (content === 'nolive' && !key) throw new Error('"라이브 빼고"는 API 키가 필요합니다. 키를 넣거나 다른 항목을 골라주세요.');
+    store.set('ch', id); store.set('key', key); store.set('content', content);
+    opts = { channelId: id, key, content, shuffle: $('shuffle').checked, muted: $('muted').checked };
+    if (content === 'nolive') await buildQueue();
+    history.replaceState(null, '', `?channel=${id}&shuffle=${opts.shuffle?1:0}&content=${content}`);
     $('setup').style.display = 'none';
     $('stage').style.display = 'block';
     loadApi();
   } catch (e) { $('err').textContent = e.message; }
+  $('start').disabled = false;
 };
 
 function loadApi() {
@@ -118,44 +186,64 @@ function loadApi() {
 }
 window.onYouTubeIframeAPIReady = createPlayer;
 
+const isQueueMode = () => opts.content === 'nolive';
+
 function createPlayer() {
-  if (player) { player.destroy(); player = null; }
-  player = new YT.Player('player', {
-    width: '100%', height: '100%',
-    playerVars: { listType: 'playlist', list: opts.uploads, autoplay: 1, rel: 0, playsinline: 1, origin: location.origin },
-    events: {
-      onReady: e => {
-        if (opts.muted) e.target.mute();
-        e.target.setLoop(true);                 // 끝나면 처음부터 다시
-        if (opts.shuffle) {
-          e.target.setShuffle(true);
-          // 셔플 후 랜덤 위치에서 시작
-          setTimeout(() => {
-            const list = e.target.getPlaylist() || [];
-            if (list.length) e.target.playVideoAt(Math.floor(Math.random() * list.length));
-          }, 800);
-        } else {
-          e.target.playVideo();
-        }
-      },
-      onStateChange: e => {
-        if (e.data === YT.PlayerState.PLAYING) updateTitle();
-        // 플레이리스트 끝 → loop가 안 먹는 경우 대비
-        if (e.data === YT.PlayerState.ENDED) {
-          const list = player.getPlaylist() || [];
-          if (player.getPlaylistIndex() >= list.length - 1) player.playVideoAt(0);
-        }
-      },
-      onError: () => setTimeout(() => player.nextVideo(), 1000)  // 삽입 금지/삭제 영상은 건너뛰기
+  if (player) {
+    player.destroy(); player = null;
+    const old = $('player'); if (old) old.remove();
+    $('stage').insertAdjacentHTML('afterbegin', '<div id="player"></div>');
+  }
+  const vars = { autoplay: 1, rel: 0, playsinline: 1, origin: location.origin };
+  const conf = { width: '100%', height: '100%', playerVars: vars, events: {} };
+  if (isQueueMode()) conf.videoId = queue[qi];
+  else { vars.listType = 'playlist'; vars.list = PREFIX[opts.content] + opts.channelId.slice(2); }
+
+  conf.events.onReady = e => {
+    if (opts.muted) e.target.mute();
+    if (isQueueMode()) { e.target.playVideo(); return; }
+    e.target.setLoop(true);                 // 끝나면 처음부터 다시
+    if (opts.shuffle) {
+      e.target.setShuffle(true);
+      setTimeout(() => {                    // 셔플 후 랜덤 위치에서 시작
+        const list = e.target.getPlaylist() || [];
+        if (list.length) e.target.playVideoAt(Math.floor(Math.random() * list.length));
+      }, 800);
+    } else e.target.playVideo();
+  };
+  conf.events.onStateChange = e => {
+    if (e.data === YT.PlayerState.PLAYING) updateTitle();
+    if (e.data === YT.PlayerState.ENDED) {
+      if (isQueueMode()) return next();
+      const list = player.getPlaylist() || [];      // loop가 안 먹는 경우 대비
+      if (player.getPlaylistIndex() >= list.length - 1) player.playVideoAt(0);
     }
-  });
+  };
+  conf.events.onError = () => setTimeout(next, 1000);   // 삽입 금지/삭제 영상은 건너뛰기
+  player = new YT.Player('player', conf);
+}
+
+async function next() {
+  if (!player) return;
+  if (!isQueueMode()) return player.nextVideo();
+  qi++;
+  if (qi >= queue.length) {                  // 한 바퀴 다 돌면 새 영상 반영해서 다시
+    try { await buildQueue(); } catch { qi = 0; if (opts.shuffle) shuffleArr(queue); }
+  }
+  player.loadVideoById(queue[qi]);
+}
+function prev() {
+  if (!player) return;
+  if (!isQueueMode()) return player.previousVideo();
+  qi = (qi - 1 + queue.length) % queue.length;
+  player.loadVideoById(queue[qi]);
 }
 
 function updateTitle() {
   const d = player.getVideoData ? player.getVideoData() : null;
-  const list = player.getPlaylist() || [];
-  $('now').textContent = d && d.title
-    ? `▶ ${d.title}  (${player.getPlaylistIndex() + 1}/${list.length})` : '재생 중';
+  const pos = isQueueMode() ? `${qi + 1}/${queue.length}`
+    : `${player.getPlaylistIndex() + 1}/${(player.getPlaylist() || []).length}`;
+  $('now').textContent = d && d.title ? `▶ ${d.title}  (${pos})` : '재생 중';
 }
 
 // 워치독: 1분 이상 재생이 멈춰 있으면 자동 복구 (24시간 무인 재생용)
@@ -167,16 +255,14 @@ setInterval(() => {
   if (Date.now() - lastProgress > 60000) {
     lastProgress = Date.now();
     if (st === YT.PlayerState.BUFFERING || st === -1) createPlayer();  // 완전히 멈춤 → 플레이어 재생성
-    else player.nextVideo();
+    else next();
   }
 }, 10000);
 
-$('nextBtn').onclick = () => player && player.nextVideo();
-$('prevBtn').onclick = () => player && player.previousVideo();
+$('nextBtn').onclick = () => next();
+$('prevBtn').onclick = () => prev();
 $('fsBtn').onclick = () => document.fullscreenElement ? document.exitFullscreen() : $('stage').requestFullscreen();
-$('backBtn').onclick = () => {
-  location.href = location.pathname;   // 설정 화면으로 돌아가기
-};
+$('backBtn').onclick = () => { location.href = location.pathname; };   // 설정 화면으로 돌아가기
 
 // 마우스 움직이면 하단 바 잠깐 표시
 let hideT;
